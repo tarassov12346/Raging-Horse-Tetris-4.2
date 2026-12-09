@@ -19,9 +19,6 @@ RUN mvn clean package -DskipTests
 # ==============================================================================
 # Этап 1.5: Эталонный JRE 21 (Eclipse Temurin) без зависимости от Launchpad PPA
 # ==============================================================================
-# Удали строку FROM eclipse-temurin:21-jre-focal AS jre
-# И сразу копируй JDK/JRE из первого этапа build:
-COPY --from=build /opt/java/openjdk /opt/java/openjdk
 
 
 # ==============================================================================
@@ -40,8 +37,8 @@ RUN apt-get update && apt-get install -y \
     curl \
     && rm -rf /var/lib/apt/lists/*
 
-# Копируем готовую Java 21 напрямую из официального образа Eclipse Temurin
-COPY --from=jre /opt/java/openjdk /opt/java/openjdk
+# Копируем готовую Java 21 напрямую из первого этапа сборки (build)
+COPY --from=build /opt/java/openjdk /opt/java/openjdk
 
 # Прописываем системные переменные, чтобы среда безошибочно видела Java
 ENV JAVA_HOME=/opt/java/openjdk
