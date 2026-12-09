@@ -1,5 +1,5 @@
 # ==============================================================================
-# Этап 1: Сборка игрового ядра (Твой эталонный Builder-слой)
+# Этап 1: Сборка игрового ядра
 # ==============================================================================
 FROM maven:3.9.6-eclipse-temurin-21 AS build
 WORKDIR /app
@@ -17,7 +17,12 @@ COPY src ./src
 RUN mvn clean package -DskipTests
 
 # ==============================================================================
-# Этап 2: Финальный рантайм (Твоя база v1.40.0-focal + чистая Java 21)
+# Этап 1.5: Эталонный JRE 21 (Eclipse Temurin) без зависимости от Launchpad PPA
+# ==============================================================================
+FROM eclipse-temurin:21-jre-focal AS jre
+
+# ==============================================================================
+# Этап 2: Финальный рантайм (Playwright v1.30.0-focal + чистая Java 21)
 # ==============================================================================
 FROM mcr.microsoft.com/playwright:v1.30.0-focal
 WORKDIR /app
@@ -25,19 +30,18 @@ WORKDIR /app
 # Неинтерактивный режим, чтобы apt-get не запрашивал выбор таймзоны при сборке
 ENV DEBIAN_FRONTEND=noninteractive
 
-# Добавляем официальный репозиторий Ubuntu для установки Java 21 (так как в чистой Focal её нет)
-# И устанавливаем утилиту zip для твоего костыля логгера
-RUN apt-get update && apt-get install -y software-properties-common && \
-    add-apt-repository -y ppa:openjdk-r/ppa && \
-    apt-get update && apt-get install -y \
-    openjdk-21-jre-headless \
+# Устанавливаем только системные утилиты (zip, wget, curl) из стандартных зеркал Ubuntu
+RUN apt-get update && apt-get install -y \
     zip \
     wget \
     curl \
     && rm -rf /var/lib/apt/lists/*
 
+# Копируем готовую Java 21 напрямую из официального образа Eclipse Temurin
+COPY --from=jre /opt/java/openjdk /opt/java/openjdk
+
 # Прописываем системные переменные, чтобы среда безошибочно видела Java
-ENV JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64
+ENV JAVA_HOME=/opt/java/openjdk
 ENV PATH=$JAVA_HOME/bin:$PATH
 
 # Переменная для Playwright: сообщаем, что браузеры уже вшиты в базовый образ
@@ -46,7 +50,7 @@ ENV PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1
 # Копируем собранный JAR-файл игры из первого этапа сборки
 COPY --from=build /app/target/Raging-Horse-Tetris-4.2-0.0.1-SNAPSHOT.jar app.jar
 
-# ТВОЙ КОСТЫЛЬ ОЧИСТКИ ЛОГГЕРА (удаляет конфликтующий slf4j-simple на лету)
+# Очистка конфликтующего slf4j-simple из fat-jar
 RUN zip -d app.jar BOOT-INF/lib/slf4j-simple-*.jar || true
 
 # Создаем физические директории внутри Linux-контейнера для сохранения скриншотов дампов игр
@@ -57,7 +61,7 @@ RUN mkdir -p /app/src/main/resources/static/shots \
 # Открываем порты: 8080 для веб-трафика/WebSocket, 5701 для кластера Hazelcast
 EXPOSE 8080 5701
 
-# Точка входа для запуска игрового движка реального времени с твоими флагами Hazelcast и путями
+# Точка входа для запуска игрового движка реального времени с флагами Hazelcast и путями
 ENTRYPOINT ["java", \
             "-XX:+UseContainerSupport", \
             "-XX:+UseZGC", \
