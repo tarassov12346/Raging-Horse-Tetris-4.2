@@ -19,7 +19,10 @@ RUN mvn clean package -DskipTests
 # ==============================================================================
 # Этап 1.5: Эталонный JRE 21 (Eclipse Temurin) без зависимости от Launchpad PPA
 # ==============================================================================
-FROM eclipse-temurin:21-jre-focal AS jre
+# Удали строку FROM eclipse-temurin:21-jre-focal AS jre
+# И сразу копируй JDK/JRE из первого этапа build:
+COPY --from=build /opt/java/openjdk /opt/java/openjdk
+
 
 # ==============================================================================
 # Этап 2: Финальный рантайм (Playwright v1.30.0-focal + чистая Java 21)
