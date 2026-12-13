@@ -30,7 +30,6 @@ import java.util.Base64;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
-import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledFuture;
 import java.util.stream.Collectors;
 
@@ -577,52 +576,39 @@ public class TetrisController {
 
         String playerName = currentState.getGame().getPlayerName();
         int playerScore = currentState.getGame().getPlayerScore();
-
-        // Выделенный Executor на базе виртуальных потоков для неблокирующих I/O операций (gRPC, БД)
-        var virtualExecutor = Executors.newVirtualThreadPerTaskExecutor();
-
-        // 1. Асинхронно запрашиваем данные игрока через gRPC
-        CompletableFuture.supplyAsync(() -> gameService.getGameData(playerName), virtualExecutor)
-                .thenAcceptAsync(rawData -> {
-                    if (rawData == null || rawData.isEmpty() || rawData.equals("{}")) return;
+// Используем общий бин applicationTaskExecutor (Loom) вместо создания нового ExecutorService на каждый вызов
+        CompletableFuture.supplyAsync(() -> gameService.getGameData(playerName), applicationTaskExecutor)
+// thenComposeAsync разворачивает вложенный CompletableFuture, чтобы нижний .exceptionally() ловил ошибки всей цепочки
+                .thenComposeAsync(rawData -> {
+                    if (rawData == null || rawData.isEmpty() || rawData.equals("{}")) {
+                        return CompletableFuture.completedFuture(null);
+                    }
 
                     JSONObject jsonGameData = new JSONObject(rawData);
                     String bestPlayer = jsonGameData.optString("bestplayer", "None");
                     int bestScore = jsonGameData.optInt("bestscore", 0);
                     int playerBestScore = jsonGameData.optInt("playerbestscore", 0);
 
-                    // 🔥 МГНОВЕННЫЙ ОТВЕТ: Отправляем финальный экран пользователю сразу,
-                    // не дожидаясь тяжелого рендеринга графики Playwright!
                     displayService.sendFinalStateToBeDisplayed(playGameService, template, destinationId);
+                    // Рендерим кадр один раз в выделенном OS-потоке Playwright и получаем JPEG как byte[] в RAM (без записи на диск)
+                    return gameArtefactService
+                            .makeDesktopSnapshot("deskTopSnapShot", playGameService, currentState, bestPlayer, bestScore)
+                            .thenAcceptAsync(bytes -> {
+                                if (bytes.length == 0) return;
 
-                    // 2. ЗАПУСКАЕМ ЦЕПОЧКУ АРТЕФАКТОВ: Генерация обычного скриншота (улетает в пул Playwright)
-                    gameArtefactService.makeDesktopSnapshot("deskTopSnapShot", playGameService, currentState, bestPlayer, bestScore)
-                            // Этот блок выполнится в виртуальном потоке СТРОГО после того, как файл ляжет на диск
-                            .thenRunAsync(() -> {
                                 mongoService.cleanImageMongodb(playerName, "deskTopSnapShot");
-                                mongoService.loadSnapShotIntoMongodb(playerName, "deskTopSnapShot");
+                                mongoService.loadSnapShotIntoMongodb(playerName, "deskTopSnapShot", bytes);
                                 log.info("📸 Обычный скриншот deskTopSnapShot для {} успешно сохранен в Mongo", playerName);
-
-                                // 3. ПОСЛЕДОВАТЕЛЬНЫЙ ШАГ: Проверяем рекорд только после готовности первого скриншота!
-                                if (playerScore >= playerBestScore) {
-                                    log.info("🏆 Игрок {} побил личный рекорд ({} >= {}). Запуск рекордного скриншота...",
-                                            playerName, playerScore, playerBestScore);
-
-                                    // Запускаем генерацию рекордного скриншота
-                                    gameArtefactService.makeDesktopSnapshot("deskTopSnapShotBest", playGameService, currentState, bestPlayer, bestScore)
-                                            // Выполнится строго после того, как "Best" кадр физически запишется на диск
-                                            .thenRunAsync(() -> {
-                                                mongoService.cleanImageMongodb(playerName, "deskTopSnapShotBest");
-                                                mongoService.loadSnapShotIntoMongodb(playerName, "deskTopSnapShotBest");
-                                                log.info("🏆 Рекордный скриншот deskTopSnapShotBest для {} успешно сохранен в Mongo", playerName);
-                                            }, virtualExecutor);
+                    // Обновляем лучший снимок только при счете > 0 и >= личного рекорда, переиспользуя те же bytes
+                                if (playerScore > 0 && playerScore >= playerBestScore) {
+                                    mongoService.cleanImageMongodb(playerName, "deskTopSnapShotBest");
+                                    mongoService.loadSnapShotIntoMongodb(playerName, "deskTopSnapShotBest", bytes);
+                                    log.info("🏆 Рекордный скриншот deskTopSnapShotBest для {} успешно обновлен в Mongo (счет: {})", playerName, playerScore);
                                 }
-
-                            }, virtualExecutor);
-
-                }, virtualExecutor)
+                            }, applicationTaskExecutor);
+                }, applicationTaskExecutor)
                 .exceptionally(e -> {
-                    log.error("💥 Критический сбой в асинхронной цепочке скриншотов для {}: {}", playerName, e.getMessage());
+                    log.error("💥 Критический сбой в асинхронной цепочке скриншотов для {}: {}", playerName, e.getMessage(), e);
                     return null;
                 });
     }

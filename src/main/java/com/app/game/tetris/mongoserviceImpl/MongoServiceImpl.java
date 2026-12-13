@@ -7,12 +7,8 @@ import com.app.service.grpc.*;
 import com.google.protobuf.ByteString;
 import lombok.extern.slf4j.Slf4j;
 import net.devh.boot.grpc.client.inject.GrpcClient;
-import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
-import java.io.IOException;
-import java.nio.file.Files;
-import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
@@ -22,30 +18,30 @@ import java.util.concurrent.TimeUnit;
 @Slf4j
 public class MongoServiceImpl implements MongoService {
 
-    private final String shotsPath;
     private final MongoFeignClient mongoFeignClient;
 
     @GrpcClient("mongo-service")
     private SnapshotServiceGrpc.SnapshotServiceBlockingStub snapshotStub;
 
-    public MongoServiceImpl(@Value("${shotsPath}") String shotsPath, MongoFeignClient mongoFeignClient) {
-        this.shotsPath = shotsPath;
+    public MongoServiceImpl(MongoFeignClient mongoFeignClient) {
         this.mongoFeignClient = mongoFeignClient;
     }
 
     @Override
-    public void loadSnapShotIntoMongodb(String playerName, String fileName) {
-        String pathToShots = System.getProperty("user.dir") + shotsPath;
-        try {
-            byte[] data = Files.readAllBytes(Path.of(pathToShots + fileName + ".jpg"));
+    public void loadSnapShotIntoMongodb(String playerName, String fileName, byte[] data) {
+        if (data == null || data.length == 0) {
+            log.warn("⚠️ Пустой массив байтов для скриншота {} игрока {}, отправка отменена", fileName, playerName);
+            return;
+        }
 
+        try {
             SnapshotRequest request = SnapshotRequest.newBuilder()
                     .setPlayerName(playerName)
                     .setFileName(fileName)
                     .setData(ByteString.copyFrom(data))
                     .build();
 
-            log.info("🛰 Отправка скриншота {} через gRPC для игрока {}", fileName, playerName);
+            log.info("🛰 Отправка скриншота {} ({} байт) через gRPC для игрока {}", fileName, data.length, playerName);
 
             // 🔥 ОПТИМИЗАЦИЯ: Принудительный дедлайн на 10 секунд для защиты от зависания потоков Loom
             SnapshotResponse response = snapshotStub
@@ -55,8 +51,6 @@ public class MongoServiceImpl implements MongoService {
             if (response.getSuccess()) {
                 log.info("✅ gRPC ответ: {}", response.getMessage());
             }
-        } catch (IOException e) {
-            log.error("❌ Ошибка файловой системы при чтению скриншота: {}", e.getMessage());
         } catch (Exception e) {
             log.error("❌ Ошибка gRPC при отправке скриншота {}: {}", fileName, e.getMessage());
         }
@@ -140,6 +134,11 @@ public class MongoServiceImpl implements MongoService {
 
     @Override
     public void loadMugShotIntoMongodb(String playerName, byte[] data) {
+        if (data == null || data.length == 0) {
+            log.warn("⚠️ Пустой массив байтов для аватара MugShot игрока {}, отправка отменена", playerName);
+            return;
+        }
+
         try {
             MugShotRequest request = MugShotRequest.newBuilder()
                     .setPlayerName(playerName)
@@ -153,6 +152,7 @@ public class MongoServiceImpl implements MongoService {
             log.error("❌ Ошибка gRPC при загрузке аватара MugShot для {}: {}", playerName, e.getMessage());
         }
     }
+
 
     @Override
     public byte[] loadByteArrayFromMongodb(String playerName, String fileName) {

@@ -6,43 +6,37 @@ import com.app.game.tetris.tetriservice.PlayGameService;
 import com.microsoft.playwright.Browser;
 import com.microsoft.playwright.BrowserContext;
 import com.microsoft.playwright.Page;
+import com.microsoft.playwright.options.ScreenshotType;
 import com.microsoft.playwright.options.WaitForSelectorState;
 import jakarta.annotation.PreDestroy;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
-import java.nio.file.Paths;
+import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.ThreadFactory;
-import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.TimeUnit;
+import java.util.stream.Stream;
 
 @Slf4j
 @Service
 public class GameArtefactServiceImpl implements GameArtefactService {
 
-    @Value("${shotsPath}")
-    private String shotsPath;
-
     private final Browser browser;
     private final String baseUrl;
 
-    // 🔥 РЕШЕНИЕ ДЛЯ LOOM: Выделенный пул платформенных (OS) потоков для изоляции блокирующего JNI/Playwright ввода-вывода.
-    // Это гарантирует, что тяжелый Chromium-рендеринг никогда не зажмет виртуальные потоки Loom.
-    private final ExecutorService playwrightExecutor = Executors.newFixedThreadPool(
-            Math.max(2, Runtime.getRuntime().availableProcessors()),
-            new ThreadFactory() {
-                private final AtomicInteger counter = new AtomicInteger(1);
-                @Override
-                public Thread newThread(Runnable r) {
-                    Thread t = new Thread(r, "playwright-render-" + counter.getAndIncrement());
-                    t.setDaemon(true);
-                    return t;
-                }
-            }
-    );
+    // Один выделенный OS-поток гарантирует строго последовательное обращение к синглтон-бину Browser:
+    // - 0 гонок потоков и ошибок протокола Playwright (__adopt__)
+    // - 0 пиннинга виртуальных потоков Loom
+    // - Минимум RAM в GitHub Codespaces (в памяти только один процесс Firefox)
+    private final ExecutorService playwrightExecutor = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "playwright-render-single");
+        t.setDaemon(true);
+        return t;
+    });
 
     public GameArtefactServiceImpl(Browser browser, @Value("${app.base-url}") String baseUrl) {
         this.browser = browser;
@@ -50,28 +44,29 @@ public class GameArtefactServiceImpl implements GameArtefactService {
     }
 
     @Override
-    public CompletableFuture<Void> makeDesktopSnapshot(String fileNameDetail, PlayGameService playGameService, State state, String bestPlayerName, int bestPlayerScore) {
-        // 🔥 Обертываем выполнение в CompletableFuture, чтобы вызывающий поток мог дождаться окончания записи файла
-        return CompletableFuture.runAsync(
+    public CompletableFuture<byte[]> makeDesktopSnapshot(String fileNameDetail,
+                                                         PlayGameService playGameService,
+                                                         State state,
+                                                         String bestPlayerName,
+                                                         int bestPlayerScore) {
+        return CompletableFuture.supplyAsync(
                 () -> executeSnapshotGeneration(fileNameDetail, playGameService, state, bestPlayerName, bestPlayerScore),
                 playwrightExecutor
         );
     }
 
-
-    private void executeSnapshotGeneration(String fileNameDetail, PlayGameService playGameService, State state, String bestPlayerName, int bestPlayerScore) {
-        String pathToShots = System.getProperty("user.dir") + shotsPath;
-        String format = "jpg";
-        String fileName = pathToShots + fileNameDetail + "." + format;
-
-        // 🔥 УБРАЛИ ГЛОБАЛЬНЫЙ LOCK: Каждый поток работает в своем BrowserContext параллельно!
+    private byte[] executeSnapshotGeneration(String fileNameDetail,
+                                             PlayGameService playGameService,
+                                             State state,
+                                             String bestPlayerName,
+                                             int bestPlayerScore) {
         try (BrowserContext context = browser.newContext();
              Page page = context.newPage()) {
 
-            page.context().addInitScript("localStorage.setItem('jwt_token', 'fake-token')");
+            context.addInitScript("localStorage.setItem('jwt_token', 'fake-token')");
 
             char[][] cellsCharMatrix = playGameService.drawTetraminoOnCells(state);
-            java.util.List<String> cellsList = java.util.stream.Stream.of(cellsCharMatrix)
+            List<String> cellsList = Stream.of(cellsCharMatrix)
                     .map(String::new)
                     .toList();
 
@@ -101,7 +96,7 @@ public class GameArtefactServiceImpl implements GameArtefactService {
                 }
             """;
 
-            java.util.Map<String, Object> data = java.util.Map.of(
+            Map<String, Object> data = Map.of(
                     "cells", cellsList,
                     "baseUrl", baseUrl,
                     "status", "Game OVER!!!",
@@ -115,27 +110,32 @@ public class GameArtefactServiceImpl implements GameArtefactService {
             page.evaluate(massiveJsInject, data);
 
             page.waitForSelector("#gameStatusBox", new Page.WaitForSelectorOptions().setState(WaitForSelectorState.VISIBLE));
-            page.waitForSelector("#c19v11");
 
-            page.screenshot(new Page.ScreenshotOptions().setPath(Paths.get(fileName)));
-            log.info("📸 [Playwright] Скриншот успешно сгенерирован: {}", fileNameDetail);
+            // Снимаем скриншот напрямую в массив байтов в RAM без записи временного файла на диск
+            byte[] screenshotBytes = page.screenshot(new Page.ScreenshotOptions()
+                    .setType(ScreenshotType.JPEG)
+                    .setQuality(85));
 
-        } catch (com.microsoft.playwright.PlaywrightException e) {
-            if (e.getMessage().contains("__adopt__")) {
-                // 🔥 ИСПРАВЛЕНИЕ УТЕЧКИ: Немедленный return! Предотвращаем каскадные ошибки сломанного контекста
-                log.warn("⚠️ [Playwright] Внутренний сбой контекста Chromium (adopt), генерация прервана: {}", e.getMessage());
-            } else {
-                log.error("💥 Критическая ошибка рендеринга Playwright: {}", e.getMessage());
-            }
+            log.info("📸 [Playwright] Скриншот сгенерирован в память ({} байт): {}", screenshotBytes.length, fileNameDetail);
+            return screenshotBytes;
+
         } catch (Exception e) {
             log.error("💥 Сбой генерации скриншота для файла {}: ", fileNameDetail, e);
+            return new byte[0];
         }
     }
 
-    // Безопасное закрытие пула при остановке приложения Spring Boot
     @PreDestroy
     public void shutdown() {
         log.info("🛑 Завершение работы пула рендеринга Playwright...");
         playwrightExecutor.shutdown();
+        try {
+            if (!playwrightExecutor.awaitTermination(5, TimeUnit.SECONDS)) {
+                playwrightExecutor.shutdownNow();
+            }
+        } catch (InterruptedException e) {
+            playwrightExecutor.shutdownNow();
+            Thread.currentThread().interrupt();
+        }
     }
 }

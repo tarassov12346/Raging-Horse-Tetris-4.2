@@ -20,5 +20,6 @@ public interface MongoService {
 
     void loadMugShotIntoMongodb(String playerName, byte[] data);
 
-    void loadSnapShotIntoMongodb(String playerName, String fileName);
+    void loadSnapShotIntoMongodb(String playerName, String fileName, byte[] data);
+
 }
