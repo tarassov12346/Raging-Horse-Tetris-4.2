@@ -8,6 +8,10 @@ import org.springframework.context.annotation.Configuration;
 
 @Configuration
 public class PlaywrightConfig {
+    // Playwright используется на бэкенде для рендеринга финального игрового поля (snapShot.html)
+    // в headless-браузере и снятия JPEG-скриншотов прямо в оперативную память (byte[]) перед отправкой в MongoDB.
+    // Поднимаем один общий синглтон-процесс браузера при старте, чтобы не тратить ресурсы на запуск Firefox
+    // при каждом Game Over и экономить RAM в контейнере (потокобезопасность обеспечивается очередью в GameArtefactServiceImpl).
     @Bean(destroyMethod = "close") // Spring вызовет close() при завершении работы
     public Playwright playwright() {
         return Playwright.create();

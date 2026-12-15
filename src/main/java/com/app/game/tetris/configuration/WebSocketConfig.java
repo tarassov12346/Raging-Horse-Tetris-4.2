@@ -5,6 +5,7 @@ import org.slf4j.LoggerFactory;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.messaging.Message;
 import org.springframework.messaging.MessageChannel;
+import org.springframework.messaging.MessageDeliveryException;
 import org.springframework.messaging.simp.config.ChannelRegistration;
 import org.springframework.messaging.simp.config.MessageBrokerRegistry;
 import org.springframework.messaging.simp.stomp.StompCommand;
@@ -28,11 +29,13 @@ public class WebSocketConfig implements WebSocketMessageBrokerConfigurer {
     public void registerStompEndpoints(StompEndpointRegistry registry) {
         registry.addEndpoint("/websocket")
                 .setAllowedOriginPatterns("*")
-                .addInterceptors(new UserHandshakeInterceptor()); // СВЯЗКА С ГЕЙТВЕЕМ ТУТ
+                .addInterceptors(new UserHandshakeInterceptor()); // Перехватчик HTTP-рукопожатия для чтения заголовков Gateway
     }
 
     @Override
     public void configureClientInboundChannel(ChannelRegistration registration) {
+        // Исполнители каналов STOMP не переопределяем вручную: при spring.threads.virtual.enabled=true
+        // Spring Boot 3.4 сам автоматически переводит их на виртуальные потоки Loom
         registration.interceptors(new ChannelInterceptor() {
             @Override
             public Message<?> preSend(Message<?> message, MessageChannel channel) {
@@ -41,10 +44,11 @@ public class WebSocketConfig implements WebSocketMessageBrokerConfigurer {
                 if (accessor != null && StompCommand.CONNECT.equals(accessor.getCommand())) {
                     Map<String, Object> sessionAttributes = accessor.getSessionAttributes();
 
-                    // 🔥 ЗАЩИТНЫЙ БАРЬЕР: Предотвращаем NullPointerException при пустых атрибутах сессии
+                    // Второй рубеж защиты (на уровне STOMP): если атрибуты пусты или нет userId,
+                    // жестко обрываем CONNECT исключением вместо пропуска неавторизованного сокета
                     if (sessionAttributes == null) {
-                        log.error("❌ [WS Auth] Отклонено: Атрибуты сессии WebSocket отсутствуют (Обход Gateway?)");
-                        return message;
+                        log.error("❌ [WS Auth] Отклонено: Атрибуты сессии WebSocket отсутствуют");
+                        throw new MessageDeliveryException("Missing WebSocket session attributes");
                     }
 
                     String userId = (String) sessionAttributes.get("userId");
@@ -56,10 +60,10 @@ public class WebSocketConfig implements WebSocketMessageBrokerConfigurer {
                                 new UsernamePasswordAuthenticationToken(principalName, null, Collections.emptyList());
                         accessor.setUser(auth);
 
-                        // 🔥 ЗАЩИТА ОТ PINNING: Заменяем System.out на неблокирующий SLF4J логгер
                         log.info("✅ WS Connected via Gateway: {}", principalName);
                     } else {
                         log.warn("❌ [WS Auth] Подключение отклонено: В заголовках Gateway отсутствует X-User-Id");
+                        throw new MessageDeliveryException("Missing X-User-Id in WebSocket session");
                     }
                 }
                 return message;

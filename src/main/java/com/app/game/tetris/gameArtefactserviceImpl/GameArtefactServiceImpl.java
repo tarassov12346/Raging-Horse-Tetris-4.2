@@ -28,10 +28,16 @@ public class GameArtefactServiceImpl implements GameArtefactService {
     private final Browser browser;
     private final String baseUrl;
 
-    // Один выделенный OS-поток гарантирует строго последовательное обращение к синглтон-бину Browser:
-    // - 0 гонок потоков и ошибок протокола Playwright (__adopt__)
-    // - 0 пиннинга виртуальных потоков Loom
-    // - Минимум RAM в GitHub Codespaces (в памяти только один процесс Firefox)
+    // Инженерный компромисс (1 OS-поток с 1 браузером против пула потоков со своими браузерами):
+    // - В Playwright один объект Browser нельзя делить между несколькими потоками одновременно,
+    //   поэтому параллельный пул потребовал бы запускать отдельный процесс Firefox на каждый поток
+    //   (например, 4 потока = 4 браузера = ~600 МБ RAM).
+    // - Мы сознательно выбираем 1 выделенный OS-поток и 1 процесс Firefox (~150 МБ RAM):
+    //   это исключает гонки потоков (__adopt__) и экономит память для всего стека в GitHub Codespaces.
+    // - Для самой игры это не узкое горлышко: скриншот снимается 1 раз в конце партии в фоне уже после
+    //   мгновенной отправки результата игроку, а виртуальные потоки Loom не блокируются и не простаивают
+    //   (очередь переваривает ~3-5 кадров/сек; при наличии свободной RAM легко масштабируется
+    //   до пула из 2-4 OS-потоков с отдельным Browser в ThreadLocal на каждый поток).
     private final ExecutorService playwrightExecutor = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "playwright-render-single");
         t.setDaemon(true);
