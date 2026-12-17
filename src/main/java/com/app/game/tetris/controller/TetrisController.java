@@ -60,8 +60,8 @@ public class TetrisController {
             GameService gameService,
             MongoService mongoService,
             DisplayService displayService,
-            @Qualifier("applicationTaskExecutor") Executor  applicationTaskExecutor
-            ) {
+            @Qualifier("applicationTaskExecutor") Executor applicationTaskExecutor
+    ) {
         this.taskScheduler = taskScheduler;
         this.playGameService = playGameService;
         this.template = template;
@@ -189,8 +189,9 @@ public class TetrisController {
         String userId = destinationId.split(":")[0];
 
         try {
-            // 2. Декодируем CPU-интенсивную задачу СРАЗУ в потоке брокера.
-            // Это безопасно, так как операция занимает микросекунды и не забивает Loom.
+            // 2. Декодируем Base64 сразу в потоке входящего STOMP-канала (clientInboundChannel).
+            // Это быстрая CPU-операция в памяти (микросекунды), поэтому она не задерживает прием новых сообщений,
+            // а тяжелые сетевые запросы (Feign и gRPC) сразу после этого уходят в виртуальный поток Loom.
             byte[] imageBytes = Base64.getDecoder().decode(imageBase64Stringsep);
 
             // 3. Уходим в виртуальный поток Spring только для сетевых I/O операций
@@ -252,7 +253,10 @@ public class TetrisController {
 
     // Вспомогательный метод для чистоты кода
     private void writeImageToResponse(HttpServletResponse response, byte[] image) {
-        if (image == null) return;
+        if (image == null || image.length == 0) {
+            response.setStatus(HttpServletResponse.SC_NOT_FOUND);
+            return;
+        }
         response.setHeader("Accept-ranges", "bytes");
         response.setContentType("image/jpeg");
         response.setContentLength(image.length);
@@ -261,7 +265,7 @@ public class TetrisController {
             out.write(image);
             out.flush();
         } catch (Exception e) {
-            e.printStackTrace();
+            log.warn("⚠️ Не удалось записать изображение в HTTP-ответ (клиент закрыл соединение): {}", e.getMessage());
         }
     }
 
@@ -296,18 +300,16 @@ public class TetrisController {
                                     .map(Roles::getName)
                                     .collect(Collectors.joining(";"));
 
-                            // Безопасная проверка роли без contains() по подстроке
+                            // Проверяем оба варианта имени роли ("ADMIN" и "ROLE_ADMIN"), как в deleteUser
                             boolean isAdmin = user.getRoles().stream()
-                                    .anyMatch(role -> "ADMIN".equals(role.getName()));
+                                    .anyMatch(role -> "ADMIN".equals(role.getName()) || "ROLE_ADMIN".equals(role.getName()));
 
                             return new UserResponseDTO(user.getId(), user.getUsername(), rolesString, isAdmin);
                         })
                         .collect(Collectors.toList());
 
-                // 🔥 ОТПРАВЛЯЕМ ВЕСЬ СПИСОК ОДНИМ ПАКЕТОМ (Фронтенд скажет спасибо)
-                if (!userDtos.isEmpty()) {
-                    this.template.convertAndSend("/topic/users", userDtos);
-                }
+                // Отправляем список всегда (даже пустой []), чтобы таблица на фронтенде очистилась при удалении последней записи
+                this.template.convertAndSend("/topic/users", userDtos);
 
                 // ==========================================
                 // 2. ПОДГОТОВКА И ПАКЕТНАЯ ОТПРАВКА РЕЗУЛЬТАТОВ (gRPC)
@@ -318,10 +320,8 @@ public class TetrisController {
                         .map(game -> new GameRecord(game.getId(), game.getPlayerName(), game.getPlayerScore()))
                         .collect(Collectors.toList());
 
-                // 🔥 ОТПРАВЛЯЕМ ВСЕ РЕЗУЛЬТАТЫ ОДНИМ ПАКЕТОМ
-                if (!recordDtos.isEmpty()) {
-                    this.template.convertAndSend("/topic/results", recordDtos);
-                }
+                // Отправляем список всегда (даже пустой []), чтобы таблица результатов на фронте не хранила удаленную запись
+                this.template.convertAndSend("/topic/results", recordDtos);
 
                 // Один чистый лог на весь тяжелый процесс вместо сотен логов в цикле
                 log.info("🎯 Админ-панель успешно обновлена. Отправлено {} пользователей и {} игровых записей для {}",
@@ -389,7 +389,8 @@ public class TetrisController {
                 log.error("💥 Крах операции удаления пользователя в виртуальном потоке: {}", e.getMessage(), e);
                 try {
                     this.template.convertAndSendToUser(principal.getName(), "/queue/alert", "Error during deletion!");
-                } catch (Exception ignored) {}
+                } catch (Exception ignored) {
+                }
             }
         });
     }
@@ -486,7 +487,9 @@ public class TetrisController {
                 playGameService.createStateAfterMoveDown(playGameService.getState(userId), gameService, userId); // Сразу толкнули вниз
             }
             case "4" -> playGameService.dropDownState(userId); // Мгновенный сброс (Hard Drop) сам по себе хардкорен
-
+            default -> {
+                return;
+            }
         }
 
         // Отправляем визуальное обновление на фронтенд (кроме старта)
@@ -536,24 +539,37 @@ public class TetrisController {
         String userId = parts[0];
         String playerName = (parts.length > 1) ? parts[1] : "Player_" + userId;
 
-        // 🚀 Переносим запрос к Монго в виртуальный поток Loom
         applicationTaskExecutor.execute(() -> {
             try {
                 log.info("🔄 Инициирован рестарт сессии для игрока: {}", playerName);
 
-                // Запрашиваем у MongoDB сохраненную игру (сетевое ожидание эффективно утилизирует Loom)
                 mongoService.gameRestart(playerName).ifPresentOrElse(savedGame -> {
 
-                    // Восстанавливаем состояние в распределенном кэше Hazelcast
+                    // 1. Останавливаем предыдущий таймер, если игра уже шла
+                    playGameService.stopUserTask(userId);
+
+                    // 2. Восстанавливаем состояние в кэше Hazelcast
                     var recreatedState = playGameService.recreateStateFromSavedGame(savedGame, userId);
                     playGameService.setState(recreatedState, userId);
 
-                    // ВАЖНО: Если игра была на паузе, здесь можно сразу запустить новый таймер падения,
-                    // либо дождаться от пользователя явной команды "start".
-                    // Сейчас мы просто обновляем экран фронтенда:
+                    // 3. Отрисовываем восстановленный стакан
                     displayService.sendStateToBeDisplayed(playGameService, gameService, template, destinationId);
 
-                    log.info("✅ Игровой процесс успешно восстановлен из MongoDB для {}", playerName);
+                    // 4. Сразу запускаем таймер автопадения фигур, чтобы игра была активной без нажатия NewGame
+                    ScheduledFuture<?> task = taskScheduler.scheduleAtFixedRate(
+                            () -> {
+                                try {
+                                    playGameService.createStateAfterMoveDown(playGameService.getState(userId), gameService, userId);
+                                    displayService.sendStateToBeDisplayed(playGameService, gameService, template, destinationId);
+                                } catch (Exception e) {
+                                    log.error("💥 Ошибка внутри фонового тика после рестарта для {}: {}", userId, e.getMessage());
+                                }
+                            },
+                            Duration.ofMillis(1000)
+                    );
+                    playGameService.setUserTask(userId, task);
+
+                    log.info("✅ Игровой процесс успешно восстановлен и запущен из MongoDB для {}", playerName);
                 }, () -> {
                     log.warn("⚠️ Сохранений в MongoDB для игрока {} не найдено", playerName);
                     this.template.convertAndSendToUser(destinationId, "/queue/alert", "No saved game found!");
@@ -599,7 +615,7 @@ public class TetrisController {
                                 mongoService.cleanImageMongodb(playerName, "deskTopSnapShot");
                                 mongoService.loadSnapShotIntoMongodb(playerName, "deskTopSnapShot", bytes);
                                 log.info("📸 Обычный скриншот deskTopSnapShot для {} успешно сохранен в Mongo", playerName);
-                    // Обновляем лучший снимок только при счете > 0 и >= личного рекорда, переиспользуя те же bytes
+                                // Обновляем лучший снимок только при счете > 0 и >= личного рекорда, переиспользуя те же bytes
                                 if (playerScore > 0 && playerScore >= playerBestScore) {
                                     mongoService.cleanImageMongodb(playerName, "deskTopSnapShotBest");
                                     mongoService.loadSnapShotIntoMongodb(playerName, "deskTopSnapShotBest", bytes);
