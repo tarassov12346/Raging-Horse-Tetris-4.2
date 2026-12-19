@@ -33,6 +33,12 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.ScheduledFuture;
 import java.util.stream.Collectors;
 
+// Единый гибридный контроллер игрового движка:
+// 1. Обрабатывает команды реального времени по протоколу STOMP поверх WebSocket (@MessageMapping).
+// 2. Отдает бинарные медиафайлы (аватар и скриншоты из MongoDB GridFS) по HTTP (@GetMapping).
+// 3. Разделяет нагрузку: быстрые операции в памяти (Hazelcast) выполняются сразу в потоке входящего
+//    STOMP-канала (clientInboundChannel), а все сетевые I/O-вызовы (gRPC / Feign) выносятся
+//    в виртуальные потоки Project Loom (applicationTaskExecutor), чтобы не задерживать прием команд игроков.
 @Controller
 public class TetrisController {
     private static final Logger log = LoggerFactory.getLogger(TetrisController.class);
@@ -73,23 +79,30 @@ public class TetrisController {
         this.applicationTaskExecutor = applicationTaskExecutor;
     }
 
+    // Инициализирует игровую сессию при открытии экрана игры:
+    // - синхронно создает начальный стейт в Hazelcast и сразу отдает стартовый кадр игроку;
+    // - в виртуальном потоке Loom выполняет фоновую подготовку (проверка ролей и MongoDB,
+    //   запрос глобального рекорда через gRPC и загрузка аватара лучшего игрока).
     @MessageMapping("/hello")
     public void hello(Principal principal) {
         if (principal == null) return;
-
         // Безопасный парсинг без риска получить ArrayIndexOutOfBoundsException
         String destinationId = principal.getName();
         String[] parts = destinationId.split(":");
         String userId = parts[0];
         String username = parts.length > 1 ? parts[1] : "Player_" + userId;
-
         try {
             // 1. СИНХРОННАЯ ИНИЦИАЛИЗАЦИЯ (Быстрая логика в памяти)
+            // 👇  БЫСТРАЯ ОПЕРАЦИЯ В ПАМЯТИ (поток входящего STOMP-канала: clientInboundChannel)
+            // Здесь нет сети и диска: создаем объект State в RAM, кладем в Hazelcast IMap (setState)
+            // и сразу отправляем стартовый стакан игроку. Все занимает микросекунды.
             var gameState = playGameService.initiateState(username, userId);
             playGameService.setState(gameState, userId);
             displayService.sendGameToBeDisplayed(gameState.getGame(), template, destinationId);
-
             // 2. АСИНХРОННЫЙ БЛОК (Все тяжелые I/O операции уходят в Виртуальный Поток)
+            // 👇 МЕДЛЕННЫЙ СЕТЕВОЙ I/O (уходит в виртуальный поток Loom: applicationTaskExecutor)
+            // Здесь начинаются походы по сети в другие микросервисы (gRPC и Feign),
+            // поэтому мы выносим их из потока STOMP, чтобы не тормозить других игроков.
             CompletableFuture.runAsync(() -> {
                 try {
                     // =================================================================
@@ -102,13 +115,10 @@ public class TetrisController {
                         log.info("✅ База данных микросервиса уже содержит роли.");
                     }
                     // =================================================================
-
                     // Шаг А: Подготовка БД (теперь выполняется явно здесь, линейно)
                     mongoService.prepareMongoDBForNewPLayer(username);
-
                     // Шаг Б: Запрос gRPC данных игры
                     String rawData = gameService.getGameData(username);
-
                     String bestPlayer = "None";
                     int bestScore = 0;
                     if (rawData != null && !rawData.isEmpty() && !rawData.equals("{}")) {
@@ -116,7 +126,6 @@ public class TetrisController {
                         bestPlayer = jsonGameData.optString("bestplayer", "None");
                         bestScore = jsonGameData.optInt("bestscore", 0);
                     }
-
                     // Шаг В: Загрузка тяжелого магшота из MongoDB
                     String avatarBase64 = "";
                     if (!"None".equals(bestPlayer)) {
@@ -125,53 +134,44 @@ public class TetrisController {
                             avatarBase64 = java.util.Base64.getEncoder().encodeToString(imageBytes);
                         }
                     }
-
                     // Шаг Г: Отправка приветствия клиенту через WebSocket
                     PlayerWelcomeDTO welcomeData = new PlayerWelcomeDTO(bestPlayer, bestScore, avatarBase64);
                     template.convertAndSendToUser(destinationId, "/queue/welcomeData", welcomeData);
-
                     log.info("🎯 Фоновая обработка для игрока {} успешно завершена", username);
-
                 } catch (Exception e) {
                     log.error("💥 Ошибка в фоновом виртуальном потоке для {}: {}", username, e.getMessage(), e);
                 }
             }, applicationTaskExecutor); // Передаем управляемый Spring-ом движок виртуальных потоков
-
             log.info("🚀 Основной поток контроллера освобожден для: {}", username);
-
         } catch (Exception e) {
             log.error("💥 Критическая ошибка инициализации в методе hello: {}", e.getMessage());
         }
     }
 
+    // Запрашивает в виртуальном потоке Loom личный рекорд и количество попыток игрока из PG-microservice
+    // по gRPC и отправляет их адресно в персональные очереди /user/queue/playerStat и
+    // /user/queue/playerAttemptsNumber.
     @MessageMapping("/profile")
     public void profile(Principal principal) {
         if (principal == null) return;
-
         String destinationId = principal.getName();
         String userId = destinationId.split(":")[0];
-
         var state = playGameService.getState(userId);
         if (state == null) {
             log.warn("⚠️ Попытка доступа к профилю без активного стейта для ID: {}", userId);
             return;
         }
         String playerName = state.getGame().getPlayerName();
-
         // Каноничный запуск цепочки в виртуальном потоке
         CompletableFuture.runAsync(() -> {
             try {
                 String rawData = gameService.getGameData(playerName);
-
                 if (rawData != null && !rawData.isEmpty() && !rawData.equals("{}")) {
                     JSONObject jsonGameData = new JSONObject(rawData);
-
                     this.template.convertAndSendToUser(destinationId, "/queue/playerStat",
                             new PlayerProfileDTO(playerName, jsonGameData.optInt("playerbestscore", 0)));
-
                     this.template.convertAndSendToUser(destinationId, "/queue/playerAttemptsNumber",
                             new PlayerAttemptsDTO(jsonGameData.optInt("playerAttemptsNumber", 0)));
-
                     log.info("👤 Профиль игрока {} отправлен из виртуального потока loomExecutor", playerName);
                 }
             } catch (Exception e) {
@@ -180,20 +180,20 @@ public class TetrisController {
         }, applicationTaskExecutor); // Передаем ваш единый Loom-движок
     }
 
+    // Принимает Base64-строку нового аватара по WebSocket:
+    // - декодирует Base64 в byte[] сразу в потоке входящего STOMP-канала (быстрая CPU-операция в RAM);
+    // - в виртуальном потоке Loom удаляет старое фото (Feign) и отправляет новое в MongoDB GridFS (gRPC).
     @MessageMapping("/upload")
     public void upload(String imageBase64Stringsep, Principal principal) {
         if (principal == null) return;
-
         // 1. Безопасный парсинг ID
         String destinationId = principal.getName();
         String userId = destinationId.split(":")[0];
-
         try {
             // 2. Декодируем Base64 сразу в потоке входящего STOMP-канала (clientInboundChannel).
             // Это быстрая CPU-операция в памяти (микросекунды), поэтому она не задерживает прием новых сообщений,
             // а тяжелые сетевые запросы (Feign и gRPC) сразу после этого уходят в виртуальный поток Loom.
             byte[] imageBytes = Base64.getDecoder().decode(imageBase64Stringsep);
-
             // 3. Уходим в виртуальный поток Spring только для сетевых I/O операций
             applicationTaskExecutor.execute(() -> {
                 try {
@@ -203,19 +203,15 @@ public class TetrisController {
                         return;
                     }
                     String playerName = state.getGame().getPlayerName();
-
                     // Очищаем старое фото (Feign HTTP call — идеальный блокирующий I/O для Loom)
                     mongoService.cleanImageMongodb(playerName, "");
-
                     // Грузим новое фото (gRPC call — идеальный блокирующий I/O для Loom)
                     mongoService.loadMugShotIntoMongodb(playerName, imageBytes);
-
                     log.info("📸 Аватар для игрока {} успешно обновлен в MongoDB", playerName);
                 } catch (Exception e) {
                     log.error("💥 Ошибка при обработке аватара в виртуальном потоке: {}", e.getMessage(), e);
                 }
             });
-
         } catch (IllegalArgumentException e) {
             log.error("❌ Ошибка: присланная строка не является валидным Base64: {}", e.getMessage());
         } catch (Exception e) {
@@ -223,12 +219,14 @@ public class TetrisController {
         }
     }
 
-
+    // REST-эндпоинты для прямой отдачи JPEG-изображений в теги <img> на фронтенде.
+    // Заголовок X-User-Id пробрасывается API Gateway после проверки JWT.
+    // Запросы обслуживаются в виртуальных потоках Tomcat; если стейт или картинка отсутствуют, возвращается 404.
+    // @GetMapping("/getPhoto"), /getSnapShot, /getSnapShotBest и вспомогательный метод
     @GetMapping("/getPhoto")
     public void getPhoto(@RequestHeader("X-User-Id") String userId, HttpServletResponse response) {
         String playerName = getPlayerNameOrRespond404(userId, response);
         if (playerName == null) return; // Сервер уже ответил 404, останавливаем выполнение
-
         byte[] image = mongoService.loadByteArrayFromMongodb(playerName, "mugShot");
         writeImageToResponse(response, image);
     }
@@ -237,7 +235,6 @@ public class TetrisController {
     public void getSnapShot(@RequestHeader("X-User-Id") String userId, HttpServletResponse response) {
         String playerName = getPlayerNameOrRespond404(userId, response);
         if (playerName == null) return;
-
         byte[] image = mongoService.loadByteArrayFromMongodb(playerName, "deskTopSnapShot");
         writeImageToResponse(response, image);
     }
@@ -246,12 +243,16 @@ public class TetrisController {
     public void getSnapShotBest(@RequestHeader("X-User-Id") String userId, HttpServletResponse response) {
         String playerName = getPlayerNameOrRespond404(userId, response);
         if (playerName == null) return;
-
         byte[] image = mongoService.loadByteArrayFromMongodb(playerName, "deskTopSnapShotBest");
         writeImageToResponse(response, image);
     }
 
     // Вспомогательный метод для чистоты кода
+    // Формирует бинарный HTTP-ответ с JPEG-изображением напрямую в выходной поток сервлета:
+    // - При отсутствии данных или пустом массиве байтов возвращает статус 404 Not Found вместо пустого 200 OK.
+    // - Явно задает MIME-тип (image/jpeg), точный размер тела (Content-Length) и запрет кэширования устаревших кадров,
+    //   чтобы браузер при каждом запросе отображал актуальный аватар или скриншот партии.
+    // - Использует неблокирующий SLF4J вместо printStackTrace() при обрыве соединения со стороны клиента.
     private void writeImageToResponse(HttpServletResponse response, byte[] image) {
         if (image == null || image.length == 0) {
             response.setStatus(HttpServletResponse.SC_NOT_FOUND);
@@ -281,10 +282,12 @@ public class TetrisController {
         return state.getGame().getPlayerName();
     }
 
+    // Обновляет данные админ-панели: в виртуальном потоке Loom забирает списки пользователей (Feign)
+    // и игровых результатов (gRPC) и рассылает их едиными пакетами в /topic/users и /topic/results
+    // (отправляет даже пустой список [], чтобы фронтенд корректно очищал таблицу при удалении последней записи)
     @MessageMapping("/admin")
     public void admin(Principal principal) {
         if (principal == null) return;
-
         // 🚀 Мгновенно уходим в виртуальный поток Spring, освобождая брокер WebSocket
         applicationTaskExecutor.execute(() -> {
             try {
@@ -292,51 +295,45 @@ public class TetrisController {
                 // 1. ПОДГОТОВКА И ПАКЕТНАЯ ОТПРАВКА ПОЛЬЗОВАТЕЛЕЙ
                 // ==========================================
                 List<Users> allUsersList = usersService.getAllUsers();
-
                 // Маппим весь список в памяти
                 List<UserResponseDTO> userDtos = allUsersList.stream()
                         .map(user -> {
                             String rolesString = user.getRoles().stream()
                                     .map(Roles::getName)
                                     .collect(Collectors.joining(";"));
-
                             // Проверяем оба варианта имени роли ("ADMIN" и "ROLE_ADMIN"), как в deleteUser
                             boolean isAdmin = user.getRoles().stream()
                                     .anyMatch(role -> "ADMIN".equals(role.getName()) || "ROLE_ADMIN".equals(role.getName()));
-
                             return new UserResponseDTO(user.getId(), user.getUsername(), rolesString, isAdmin);
                         })
                         .collect(Collectors.toList());
-
                 // Отправляем список всегда (даже пустой []), чтобы таблица на фронтенде очистилась при удалении последней записи
                 this.template.convertAndSend("/topic/users", userDtos);
-
                 // ==========================================
                 // 2. ПОДГОТОВКА И ПАКЕТНАЯ ОТПРАВКА РЕЗУЛЬТАТОВ (gRPC)
                 // ==========================================
                 var grpcGames = gameService.getAllGames();
-
                 List<GameRecord> recordDtos = grpcGames.stream()
                         .map(game -> new GameRecord(game.getId(), game.getPlayerName(), game.getPlayerScore()))
                         .collect(Collectors.toList());
-
                 // Отправляем список всегда (даже пустой []), чтобы таблица результатов на фронте не хранила удаленную запись
                 this.template.convertAndSend("/topic/results", recordDtos);
-
                 // Один чистый лог на весь тяжелый процесс вместо сотен логов в цикле
                 log.info("🎯 Админ-панель успешно обновлена. Отправлено {} пользователей и {} игровых записей для {}",
                         userDtos.size(), recordDtos.size(), principal.getName());
-
             } catch (Exception e) {
                 log.error("💥 Ошибка при обработке данных админки в виртуальном потоке: {}", e.getMessage(), e);
             }
         });
     }
 
+    // Каскадное удаление пользователя администратором в виртуальном потоке Loom:
+    // 1. Повторно проверяет права ADMIN и запрещает удаление самого себя.
+    // 2. Последовательно очищает сохранения и скриншоты в MongoDB, статистику в PostgreSQL и учетную запись в Users.
+    // 3. Вызывает admin(principal) для мгновенного обновления таблиц на фронтенде.
     @MessageMapping("/admin/{targetUserId}")
     public void deleteUser(@DestinationVariable Long targetUserId, Principal principal) {
         if (principal == null) return;
-
         // 🚀 Мгновенно уходим в фоновый виртуальный поток, полностью разгружая брокер WebSocket
         applicationTaskExecutor.execute(() -> {
             try {
@@ -344,24 +341,19 @@ public class TetrisController {
                 String[] parts = destinationId.split(":");
                 String userId = parts[0];
                 String username = (parts.length > 1) ? parts[1] : "Player_" + userId;
-
                 // 1. Безопасная проверка роли через единый стандарт (без префиксов-паразитов)
                 boolean isAdmin = usersService.findUserByUserName(username).getRoles().stream()
                         .anyMatch(role -> "ADMIN".equals(role.getName()) || "ROLE_ADMIN".equals(role.getName()));
-
                 if (!isAdmin) {
                     this.template.convertAndSendToUser(destinationId, "/queue/alert", "You are not admin!");
                     return;
                 }
-
                 // 2. Проверка "не удаляй себя"
                 if (userId.equals(String.valueOf(targetUserId))) {
                     this.template.convertAndSendToUser(destinationId, "/queue/alert", "You cannot delete yourself!");
                     return;
                 }
-
                 log.info("🎯 Администратор {} инициировал удаление пользователя ID: {}", username, targetUserId);
-
                 // 3. Получаем имя удаляемого пользователя через Feign (Блокирующий I/O в Loom)
                 Users targetUser = usersService.findUserById(targetUserId);
                 if (targetUser == null) {
@@ -369,22 +361,17 @@ public class TetrisController {
                     return;
                 }
                 String targetUsername = targetUser.getUsername();
-
                 // 4. Каскадная очистка игровых данных (gRPC / Feign вызовы эффективно паркуют поток Loom)
                 mongoService.cleanSavedGameMongodb(targetUsername);
                 mongoService.cleanImageMongodb(targetUsername, "");
                 mongoService.cleanImageMongodb(targetUsername, "deskTopSnapShot");
                 mongoService.cleanImageMongodb(targetUsername, "deskTopSnapShotBest");
                 gameService.deleteGameData(targetUsername);
-
                 // 5. Удаление самого пользователя в микросервисе USERS
                 usersService.deleteUser(targetUserId);
-
                 log.info("✅ Пользователь {} [ID: {}] успешно удален из всех подсистем", targetUsername, targetUserId);
-
                 // 6. Вызываем наш пакетный метод для мгновенного обновления панели у всех админов
                 admin(principal);
-
             } catch (Exception e) {
                 log.error("💥 Крах операции удаления пользователя в виртуальном потоке: {}", e.getMessage(), e);
                 try {
@@ -395,21 +382,22 @@ public class TetrisController {
         });
     }
 
+    // Центральный диспетчер игрового процесса:
+    // - по команде "start" запрашивает глобальный рекорд по gRPC и запускает периодический таймер
+    //   автопадения фигур (ScheduledFuture на базе TaskScheduler) с привязкой к userId;
+    // - по кодам "1".."4" выполняет поворот, сдвиг влево/вправо или мгновенный сброс (Hard Drop)
+    //   и сразу отправляет обновленный кадр стакана игроку; неизвестные команды отсекаются в default.
     @MessageMapping("/{moveId}")
     public void gamePlayDown(@DestinationVariable String moveId, Principal principal) {
         if (principal == null) return;
-
         String destinationId = principal.getName();
         String userId = destinationId.split(":")[0];
-
         // Проверяем наличие активного таска (таймера) — это маркер запущенной игры
         boolean hasActiveGame = playGameService.hasUserTask(userId);
-
         // Защита: если игры нет и это не старт — игнорируем пакет
         if (!hasActiveGame && !moveId.equals("start")) {
             return;
         }
-
         switch (moveId) {
             case "start" -> {
                 // 🔥 Защита от повторного старта и утечки таймеров
@@ -417,18 +405,15 @@ public class TetrisController {
                     log.warn("⚠️ Игрок {} попытался запустить игру повторно. Запрос отклонен.", userId);
                     return;
                 }
-
                 // Быстрая проверка первичной инициализации стейта
                 var state = playGameService.getState(userId);
                 if (state == null) {
                     log.warn("⚠️ Попытка старта игры без инициализированного стейта для ID: {}", userId);
                     return;
                 }
-
                 String playerName = state.getGame().getPlayerName();
-
-                // 1. Асинхронный gRPC запрос исторических рекордов в виртуальном потоке Loom
-                Thread.startVirtualThread(() -> {
+                // 1. Асинхронный gRPC запрос исторических рекордов через бин из VirtualThreadsConfig (потоки loom-*)
+                applicationTaskExecutor.execute(() -> {
                     try {
                         String rawData = gameService.getGameData(playerName);
                         if (rawData != null && !rawData.isEmpty() && !rawData.equals("{}")) {
@@ -446,19 +431,12 @@ public class TetrisController {
                         log.error("❌ Error fetching game data for {}: {}", playerName, e.getMessage());
                     }
                 });
-
-                // 2. Безопасный запуск таймера автопадения фигур
                 // 2. Безопасный запуск таймера автопадения фигур (Project Loom / TaskScheduler)
                 ScheduledFuture<?> task = taskScheduler.scheduleAtFixedRate(
                         () -> {
                             try {
-                                // ШАГ A: Бизнес-логика атомарно рассчитывает шаг падения вниз в распределенной мапе
-                                // (Этот метод вернет измененный State, либо зафиксирует Game Over)
                                 playGameService.createStateAfterMoveDown(playGameService.getState(userId), gameService, userId);
-
-                                // ШАГ Б: Чистый Read-Only слой отображения отправляет обновленный стейт на фронтенд
                                 displayService.sendStateToBeDisplayed(playGameService, gameService, template, destinationId);
-
                             } catch (Exception e) {
                                 log.error("💥 Ошибка внутри фонового тика игрового таймера для пользователя {}: {}", userId, e.getMessage());
                             }
@@ -467,13 +445,7 @@ public class TetrisController {
                 );
                 playGameService.setUserTask(userId, task);
                 log.info("🎮 Игровой цикл и автоматический планировщик падения успешно запущены для пользователя {}", playerName);
-
             }
-
-            // 🔥 ВАЖНО: Мы больше не передаем currentState снаружи контроллера!
-            // Сервисы внутри себя атомарно извлекут из памяти актуальный стейт,
-            // избавляя игровой цикл от Race Condition.
-            // Вместо старых одиночных вызовов, совмещаем ручной ход с автоматическим падением вниз
             case "1" -> {
                 playGameService.rotateState(userId); // Повернули
                 playGameService.createStateAfterMoveDown(playGameService.getState(userId), gameService, userId); // Сразу толкнули вниз
@@ -491,35 +463,30 @@ public class TetrisController {
                 return;
             }
         }
-
         // Отправляем визуальное обновление на фронтенд (кроме старта)
         if (!moveId.equals("start")) {
             displayService.sendStateToBeDisplayed(playGameService, gameService, template, destinationId);
         }
     }
 
-
+    // Замораживает игру (останавливает таймер падения до чтения матрицы, исключая гонку данных)
+    // и в виртуальном потоке Loom сохраняет слепок текущего стакана в MongoDB по gRPC.
     @MessageMapping("/save")
     public void gameSave(Principal principal) {
         if (principal == null) return;
-
         String destinationId = principal.getName();
         String userId = destinationId.split(":")[0];
-
         // 🚀 Мгновенно уходим в виртуальный поток Loom, освобождая брокер сообщений
         applicationTaskExecutor.execute(() -> {
             try {
                 // ШАГ 1: Первым делом жестко останавливаем таймер падения фигур (замораживаем игру)
                 playGameService.stopUserTask(userId);
-
                 // ШАГ 2: Только после заморозки берем стабильное, статичное состояние
                 var currentState = playGameService.getState(userId);
                 if (currentState != null) {
                     SavedGame savedGame = playGameService.saveGame(currentState.getGame(), currentState);
-
                     // ШАГ 3: Отправляем дамп в MongoDB (блокирующий gRPC-вызов безопасно паркует поток Loom)
                     mongoService.saveGame(savedGame);
-
                     // Уведомляем фронтенд об успешном сохранении
                     displayService.sendSavedStateToBeDisplayed(playGameService, template, destinationId);
                     log.info("💾 Игра успешно сохранена в MongoDB для пользователя ID: {}", userId);
@@ -530,24 +497,22 @@ public class TetrisController {
         });
     }
 
+    // Восстанавливает ранее сохраненную партию из MongoDB в виртуальном потоке Loom:
+    // останавливает старый таймер, записывает восстановленный стейт в Hazelcast,
+    // отрисовывает стакан и сразу запускает новый таймер автопадения фигур.
     @MessageMapping("/restart")
     public void gameRestart(Principal principal) {
         if (principal == null) return;
-
         String destinationId = principal.getName();
         String[] parts = destinationId.split(":");
         String userId = parts[0];
         String playerName = (parts.length > 1) ? parts[1] : "Player_" + userId;
-
         applicationTaskExecutor.execute(() -> {
             try {
                 log.info("🔄 Инициирован рестарт сессии для игрока: {}", playerName);
-
                 mongoService.gameRestart(playerName).ifPresentOrElse(savedGame -> {
-
                     // 1. Останавливаем предыдущий таймер, если игра уже шла
                     playGameService.stopUserTask(userId);
-
                     // 2. Восстанавливаем состояние в кэше Hazelcast
                     var recreatedState = playGameService.recreateStateFromSavedGame(savedGame, userId);
                     playGameService.setState(recreatedState, userId);
@@ -568,13 +533,11 @@ public class TetrisController {
                             Duration.ofMillis(1000)
                     );
                     playGameService.setUserTask(userId, task);
-
                     log.info("✅ Игровой процесс успешно восстановлен и запущен из MongoDB для {}", playerName);
                 }, () -> {
                     log.warn("⚠️ Сохранений в MongoDB для игрока {} не найдено", playerName);
                     this.template.convertAndSendToUser(destinationId, "/queue/alert", "No saved game found!");
                 });
-
             } catch (Exception e) {
                 log.error("💥 Ошибка при восстановлении игры из MongoDB: {}", e.getMessage(), e);
             }
@@ -584,12 +547,10 @@ public class TetrisController {
     @MessageMapping("/snapShot")
     public void makeSnapShot(Principal principal) {
         if (principal == null) return;
-
         String destinationId = principal.getName();
         String userId = destinationId.split(":")[0];
         var currentState = playGameService.getState(userId);
         if (currentState == null) return;
-
         String playerName = currentState.getGame().getPlayerName();
         int playerScore = currentState.getGame().getPlayerScore();
 // Используем общий бин applicationTaskExecutor (Loom) вместо создания нового ExecutorService на каждый вызов
@@ -599,19 +560,16 @@ public class TetrisController {
                     if (rawData == null || rawData.isEmpty() || rawData.equals("{}")) {
                         return CompletableFuture.completedFuture(null);
                     }
-
                     JSONObject jsonGameData = new JSONObject(rawData);
                     String bestPlayer = jsonGameData.optString("bestplayer", "None");
                     int bestScore = jsonGameData.optInt("bestscore", 0);
                     int playerBestScore = jsonGameData.optInt("playerbestscore", 0);
-
                     displayService.sendFinalStateToBeDisplayed(playGameService, template, destinationId);
                     // Рендерим кадр один раз в выделенном OS-потоке Playwright и получаем JPEG как byte[] в RAM (без записи на диск)
                     return gameArtefactService
                             .makeDesktopSnapshot("deskTopSnapShot", playGameService, currentState, bestPlayer, bestScore)
                             .thenAcceptAsync(bytes -> {
                                 if (bytes.length == 0) return;
-
                                 mongoService.cleanImageMongodb(playerName, "deskTopSnapShot");
                                 mongoService.loadSnapShotIntoMongodb(playerName, "deskTopSnapShot", bytes);
                                 log.info("📸 Обычный скриншот deskTopSnapShot для {} успешно сохранен в Mongo", playerName);
@@ -629,14 +587,13 @@ public class TetrisController {
                 });
     }
 
-
+    // При завершении игры (Game Over) в виртуальном потоке Loom отправляет финальный счет
+    // текущего игрока по gRPC в PG-microservice для сохранения в таблице результатов PostgreSQL.
     @MessageMapping("/record")
     public void makeRecord(Principal principal) {
         if (principal == null) return;
-
         String destinationId = principal.getName();
         String userId = destinationId.split(":")[0];
-
         // 🚀 Мгновенно уходим в виртуальный поток Loom, освобождая брокер сокетов
         applicationTaskExecutor.execute(() -> {
             try {
@@ -648,19 +605,14 @@ public class TetrisController {
                     log.warn("⚠️ Попытка фиксации рекорда для ID: {}, но активных игровых данных не найдено", userId);
                     return;
                 }
-
                 log.info("🏆 Инициирована отправка финального счета в БД для игрока ID: {}", userId);
-
                 // 2. gRPC-вызов к PG-microservice (блокирующий сетевой I/O безопасно паркует поток Loom)
                 gameService.doRecord(currentState.getGame());
-
                 // Безопасное логирование через плейсхолдеры
                 log.info("✅ Рекорд успешно зафиксирован в PostgreSQL для пользователя ID: {}", userId);
-
             } catch (Exception e) {
                 log.error("💥 Критическая ошибка при сохранении рекорда в gRPC-потоке: {}", e.getMessage(), e);
             }
         });
     }
-
 }
