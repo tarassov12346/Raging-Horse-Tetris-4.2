@@ -16,84 +16,48 @@ import org.springframework.stereotype.Service;
 @Slf4j
 public class DisplayServiceImpl implements DisplayService {
 
+    // Отправляет текущий кадр игрового поля в персональную очередь /queue/stateObjects
     @Override
-    public void sendStateToBeDisplayed(PlayGameService playGameService, GameService gameService, SimpMessagingTemplate template, String destinationId) {
-        String[] parts = destinationId.split(":");
-        String userId = parts[0];
-
-        // 🔥 ИСПРАВЛЕНИЕ RACE CONDITION: Извлекаем актуальное состояние,
-        // но НЕ мутируем его и не вызываем setState здесь! Это задача PlayGameService.
-        State state = playGameService.getState(userId);
-
-        if (state == null) {
-            log.warn("⚠️ [Display] Попытка отрисовать несуществующее состояние для пользователя ID: {}", userId);
-            return;
-        }
-
-        // Формируем визуал на основе стабильного кадра
-        char[][] cells = playGameService.drawTetraminoOnCells(state);
-
-        GameStateDTO stateRecord = new GameStateDTO(
-                state.getGame().getPlayerName(),
-                state.getGame().getPlayerScore(),
-                state.isRunning(),
-                cells
-        );
-
-        template.convertAndSendToUser(destinationId, "/queue/stateObjects", stateRecord);
+    public void sendStateToBeDisplayed(PlayGameService playGameService, GameService gameService,
+                                       SimpMessagingTemplate template, String destinationId) {
+        sendGameState(playGameService, template, destinationId, "/queue/stateObjects", false);
     }
 
+    // Отправляет финальный кадр при Game Over в /queue/stateFinal, принудительно выставляя running = false
     @Override
     public void sendFinalStateToBeDisplayed(PlayGameService playGameService, SimpMessagingTemplate template, String destinationId) {
-        String[] parts = destinationId.split(":");
-        String userId = parts[0];
-
-        State state = playGameService.getState(userId);
-
-        // 🔥 ЗАЩИТА ОТ NULL: Предотвращаем краш потока Loom при Game Over
-        if (state == null) {
-            log.warn("⚠️ [Display] Финальный кадр запрошен, но стейт для ID: {} уже удален", userId);
-            return;
-        }
-
-        char[][] cells = playGameService.drawTetraminoOnCells(state);
-
-        GameStateDTO finalRecord = new GameStateDTO(
-                state.getGame().getPlayerName(),
-                state.getGame().getPlayerScore(),
-                false, // Явно форсируем false для финала
-                cells
-        );
-
-        template.convertAndSendToUser(destinationId, "/queue/stateFinal", finalRecord);
+        sendGameState(playGameService, template, destinationId, "/queue/stateFinal", true);
     }
 
+    // Отправляет снимок сохраненной партии в /queue/stateSaved
     @Override
     public void sendSavedStateToBeDisplayed(PlayGameService playGameService, SimpMessagingTemplate template, String destinationId) {
-        String[] parts = destinationId.split(":");
-        String userId = parts[0];
-
-        var state = playGameService.getState(userId);
-        if (state == null) {
-            log.warn("⚠️ [Display] Попытка сохранить визуализацию для несуществующего ID: {}", userId);
-            return;
-        }
-
-        char[][] cells = playGameService.drawTetraminoOnCells(state);
-
-        GameStateDTO savedRecord = new GameStateDTO(
-                state.getGame().getPlayerName(),
-                state.getGame().getPlayerScore(),
-                state.isRunning(),
-                cells
-        );
-
-        template.convertAndSendToUser(destinationId, "/queue/stateSaved", savedRecord);
+        sendGameState(playGameService, template, destinationId, "/queue/stateSaved", false);
     }
 
+    // Общий read-only хелпер: читает снимок State без мутации и отправляет кадр в персональную очередь игрока
+    private void sendGameState(PlayGameService playGameService, SimpMessagingTemplate template,
+                               String destinationId, String queue, boolean forceStopped) {
+        String userId = destinationId.split(":")[0];
+        State state = playGameService.getState(userId);
+        if (state == null) {
+            log.warn("⚠️ [Display] Стейт для ID {} не найден при отправке в {}", userId, queue);
+            return;
+        }
+        char[][] cells = playGameService.drawTetraminoOnCells(state);
+        boolean running = !forceStopped && state.isRunning();
+        GameStateDTO payload = new GameStateDTO(
+                state.getGame().getPlayerName(),
+                state.getGame().getPlayerScore(),
+                running,
+                cells
+        );
+        template.convertAndSendToUser(destinationId, queue, payload);
+    }
+
+    // Рассылает глобальный рекорд (GameDataDTO) подписчикам общей темы /topic/daoGameObjects
     @Override
     public void sendDaoGameToBeDisplayed(GameDataDTO gameData, SimpMessagingTemplate template, String destinationId) {
-        // 🔥 ЗАЩИТА ОТ PINNING: Заменяем System.out на асинхронный логгер через {}
         log.debug("📡 Отправка GameDataDTO для {}. Данные: {}", destinationId, gameData);
         try {
             template.convertAndSend("/topic/daoGameObjects", gameData);
@@ -102,10 +66,11 @@ public class DisplayServiceImpl implements DisplayService {
         }
     }
 
+    // Отправляет имя игрока в персональную очередь /queue/gameObjects по составному destinationId (userId:username)
     @Override
-    public void sendGameToBeDisplayed(Game game, SimpMessagingTemplate template, String userId) {
+    public void sendGameToBeDisplayed(Game game, SimpMessagingTemplate template, String destinationId) {
         if (game == null) return;
         PlayerHelloDTO helloRecord = new PlayerHelloDTO(game.getPlayerName());
-        template.convertAndSendToUser(userId, "/queue/gameObjects", helloRecord);
+        template.convertAndSendToUser(destinationId, "/queue/gameObjects", helloRecord);
     }
 }

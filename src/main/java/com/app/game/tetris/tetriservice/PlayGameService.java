@@ -26,9 +26,6 @@ public interface PlayGameService {
     State moveRightState(String userId);
     State dropDownState(String userId);
 
-
-    Optional<State> moveDownState(State state);
-
     Optional<State> newTetraminoState(State state);
 
     SavedGame saveGame(Game game, State state);
@@ -41,10 +38,6 @@ public interface PlayGameService {
     State buildState(Stage stage, boolean isRunning, Game game);
 
     Stage buildStage(char[][] cells, Tetramino tetramino, int tetraminoX, int tetraminoY, int collapsedLayersCount);
-
-    Stage buildStage(char[][] cells, State state);
-
-    void removeStateForUser(String userId);
 
     char[][] drawTetraminoOnCells(State state);
 }

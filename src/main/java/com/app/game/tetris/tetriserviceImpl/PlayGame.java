@@ -1,7 +1,11 @@
 package com.app.game.tetris.tetriserviceImpl;
 
 import com.app.game.tetris.gameservice.GameService;
-import com.app.game.tetris.model.*;
+import com.app.game.tetris.model.Game;
+import com.app.game.tetris.model.SavedGame;
+import com.app.game.tetris.model.Stage;
+import com.app.game.tetris.model.State;
+import com.app.game.tetris.model.Tetramino;
 import com.app.game.tetris.tetriservice.PlayGameService;
 import com.hazelcast.core.HazelcastInstance;
 import com.hazelcast.map.IMap;
@@ -11,12 +15,14 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.scheduling.TaskScheduler;
 import org.springframework.stereotype.Service;
 
-import java.util.*;
+import java.util.Arrays;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ScheduledFuture;
-import java.util.stream.IntStream;
-
-
+import java.util.concurrent.ThreadLocalRandom;
+import java.util.function.UnaryOperator;
 
 @Service
 public class PlayGame implements PlayGameService {
@@ -25,7 +31,6 @@ public class PlayGame implements PlayGameService {
     // 🔥 ОПТИМИЗАЦИЯ ПАМЯТИ: Статический пул, чтобы не плодить HashMap на каждый спавн фигуры
     private static final Map<Character, Tetramino> TETRAMINO_POOL = new HashMap<>();
     private static final char[] TETRAMINO_KEYS = "IJLOSTZK".toCharArray();
-    private static final Random RANDOM = new Random();
 
     static {
         TETRAMINO_POOL.put('0', new Tetramino(new char[][]{{'0'}}));
@@ -39,27 +44,34 @@ public class PlayGame implements PlayGameService {
         TETRAMINO_POOL.put('K', new Tetramino(new char[][]{{'K', 'K', 'K'}, {'0', 'K', '0'}, {'0', 'K', '0'}}));
     }
 
-
     @Value("${width}")
     int WIDTH;
     @Value("${height}")
     int HEIGHT;
 
-    private final TaskScheduler taskScheduler;
     private final IMap<String, State> userStates;
 
-    public PlayGame(TaskScheduler taskScheduler, HazelcastInstance hazelcastInstance) {
-        this.taskScheduler = taskScheduler;
+    public PlayGame(HazelcastInstance hazelcastInstance) {
         this.userStates = hazelcastInstance.getMap("user-states");
     }
 
+    // Хранит активный таймер падения фигуры (ScheduledFuture) по ключу userId:
+    // позволяет проверять, запущена ли партия (hasUserTask), защищаться от двойного старта
+    // и останавливать таймер при Save, Restart, удалении игрока или Game Over.
+    // Используется локальная ConcurrentHashMap (а не Hazelcast IMap), так как ScheduledFuture
+    // привязан к планировщику текущей JVM и не сериализуется для передачи по сети.
     private final ConcurrentHashMap<String, ScheduledFuture<?>> userTasks = new ConcurrentHashMap<>();
 
+    // Сохраняет ссылку на таймер падения игрока и отменяет предыдущий, если он еще активен
     @Override
     public void setUserTask(String userId, ScheduledFuture<?> task) {
-        userTasks.put(userId, task);
+        ScheduledFuture<?> previous = userTasks.put(userId, task);
+        if (previous != null && previous != task) {
+            previous.cancel(false);
+        }
     }
 
+    // Останавливает и удаляет активный таймер автопадения фигур для указанного игрока
     @Override
     public void stopUserTask(String userId) {
         ScheduledFuture<?> task = userTasks.remove(userId);
@@ -74,15 +86,6 @@ public class PlayGame implements PlayGameService {
     }
 
     @Override
-    public void removeStateForUser(String userId) {
-        userStates.remove(userId);
-        ScheduledFuture<?> task = userTasks.remove(userId);
-        if (task != null) {
-            task.cancel(false);
-        }
-    }
-
-    @Override
     public void setState(State state, String userId) {
         userStates.put(userId, state);
     }
@@ -92,32 +95,45 @@ public class PlayGame implements PlayGameService {
         return userStates.get(userId);
     }
 
+    // Блокирует только ключ конкретного игрока в Hazelcast IMap (не блокируя остальных игроков),
+    // исключая гонку между фоновым таймером падения и ручными нажатиями клавиш.
+    // Внутри выполняются только микросекундные вычисления в RAM без сети и диска.
+    private State updateStateAtomically(String userId, UnaryOperator<State> updater) {
+        userStates.lock(userId);
+        try {
+            State current = userStates.get(userId);
+            if (current == null) {
+                return null;
+            }
+            State updated = updater.apply(current);
+            if (updated != null) {
+                userStates.put(userId, updated);
+            }
+            return updated;
+        } finally {
+            userStates.unlock(userId);
+        }
+    }
+
+    // Атомарно рассчитывает шаг падения фигуры вниз; если спавн следующей фигуры невозможен,
+    // останавливает таймер и переводит состояние в isRunning = false (Game Over)
     @Override
     public State createStateAfterMoveDown(State state, GameService gameService, String userId) {
-        State freshState = getState(userId);
-
-        if (freshState == null) {
-            return null;
-        }
-
-        Optional<State> moveDownState = moveDown(freshState, getStepDown(freshState));
-
-        if (moveDownState.isEmpty()) {
-            Optional<State> newTetraminoState = newTetraminoState(freshState);
-            if (newTetraminoState.isEmpty()) {
-                freshState = buildState(freshState.getStage(), false, freshState.getGame());
-                this.removeStateForUser(userId);
-                setState(freshState, userId);
-                return getState(userId);
-            } else {
-                freshState = newTetraminoState.orElse(freshState);
+        return updateStateAtomically(userId, freshState -> {
+            Optional<State> moveDownState = moveDown(freshState, getStepDown(freshState));
+            if (moveDownState.isEmpty()) {
+                Optional<State> newTetraminoState = newTetraminoState(freshState);
+                if (newTetraminoState.isEmpty()) {
+                    ScheduledFuture<?> task = userTasks.remove(userId);
+                    if (task != null) {
+                        task.cancel(false);
+                    }
+                    return buildState(freshState.getStage(), false, freshState.getGame());
+                }
+                return newTetraminoState.get();
             }
-        } else {
-            freshState = moveDownState.orElse(freshState);
-        }
-
-        setState(freshState, userId);
-        return getState(userId);
+            return moveDownState.get();
+        });
     }
 
     @Override
@@ -125,13 +141,14 @@ public class PlayGame implements PlayGameService {
         return buildGame(playerName, playerScore);
     }
 
+    // Создает пустой стакан со стартовой фигурой и один раз записывает готовый State в Hazelcast IMap
     @Override
     public State initiateState(String playerName, String userId) {
         Stage emptyStage = buildStage(makeEmptyMatrix(), getTetramino0(), 0, 0, 0);
         State initialState = buildState(emptyStage, true, createGame(playerName, 0));
-        userStates.put(userId, createStateWithNewTetramino(initialState).orElse(initialState));
-        setState(userStates.get(userId), userId);
-        return getState(userId);
+        State readyState = createStateWithNewTetramino(initialState).orElse(initialState);
+        userStates.put(userId, readyState);
+        return readyState;
     }
 
     @Override
@@ -140,44 +157,25 @@ public class PlayGame implements PlayGameService {
         return task != null && !task.isDone();
     }
 
+    // Атомарно выполняют мгновенный сброс фигуры вниз (Hard Drop), сдвиг или поворот по ключу userId
     @Override
     public State dropDownState(String userId) {
-        State currentState = getState(userId);
-        if (currentState != null) {
-            setState(dropDown(currentState).orElse(currentState), userId);
-        }
-        return getState(userId);
+        return updateStateAtomically(userId, s -> dropDown(s).orElse(s));
     }
 
     @Override
     public State moveRightState(String userId) {
-        State currentState = getState(userId);
-        if (currentState != null) {
-            setState(moveRight(currentState).orElse(currentState), userId);
-        }
-        return getState(userId);
+        return updateStateAtomically(userId, s -> moveRight(s).orElse(s));
     }
 
     @Override
     public State moveLeftState(String userId) {
-        State currentState = getState(userId);
-        if (currentState != null) {
-            setState(moveLeft(currentState).orElse(currentState), userId);
-        }
-        return getState(userId);
-    }
-    @Override
-    public State rotateState(String userId) {
-        State currentState = getState(userId);
-        if (currentState != null) {
-            setState(rotate(currentState).orElse(currentState), userId);
-        }
-        return getState(userId);
+        return updateStateAtomically(userId, s -> moveLeft(s).orElse(s));
     }
 
     @Override
-    public Optional<State> moveDownState(State state) {
-        return moveDown(state, getStepDown(state));
+    public State rotateState(String userId) {
+        return updateStateAtomically(userId, s -> rotate(s).orElse(s));
     }
 
     @Override
@@ -190,12 +188,15 @@ public class PlayGame implements PlayGameService {
         return buildSavedGame(game.getPlayerName(), game.getPlayerScore(), state.getStage().getCells());
     }
 
+    // Восстанавливает партию из SavedGame, спавнит новую фигуру и один раз сохраняет State в Hazelcast IMap
     @Override
     public State recreateStateFromSavedGame(SavedGame savedGame, String userId) {
         Game recreatedGame = buildGame(savedGame.getPlayerName(), savedGame.getPlayerScore());
         Stage recreatedStage = buildStage(savedGame.getCells(), getTetramino0(), 0, 0, recreatedGame.getPlayerScore() / 10);
-        setState(restartWithNewTetramino(buildState(recreatedStage, true, recreatedGame)).orElse(buildState(recreatedStage, true, recreatedGame)), userId);
-        return getState(userId);
+        State baseState = buildState(recreatedStage, true, recreatedGame);
+        State readyState = restartWithNewTetramino(baseState).orElse(baseState);
+        userStates.put(userId, readyState);
+        return readyState;
     }
 
     @Override
@@ -209,13 +210,8 @@ public class PlayGame implements PlayGameService {
     }
 
     @Override
-    public Stage buildStage(char[][] cells, State state) {
-        return buildStage(cells, state.getStage().getTetramino(), state.getStage().getTetraminoX(), state.getStage().getTetraminoY(), state.getStage().getCollapsedLayersCount());
-    }
-
-    @Override
     public char[][] drawTetraminoOnCells(State state) {
-        final char[][] c = java.util.Arrays.stream(state.getStage().getCells()).map(char[]::clone).toArray(char[][]::new);
+        final char[][] c = Arrays.stream(state.getStage().getCells()).map(char[]::clone).toArray(char[][]::new);
         int startY = state.getStage().getTetraminoY();
         int startX = state.getStage().getTetraminoX();
         char[][] shape = state.getStage().getTetramino().getShape();
@@ -233,10 +229,11 @@ public class PlayGame implements PlayGameService {
     private char[][] makeEmptyMatrix() {
         final char[][] c = new char[HEIGHT][WIDTH];
         for (int y = 0; y < HEIGHT; y++) {
-            java.util.Arrays.fill(c[y], '0'); // Быстрое заполнение на уровне ОС
+            Arrays.fill(c[y], '0');
         }
         return c;
     }
+
     private Tetramino getTetramino0() {
         return TETRAMINO_POOL.get('0');
     }
@@ -315,8 +312,9 @@ public class PlayGame implements PlayGameService {
         return !checkCollision(newState, 0, 0, false) ? Optional.of(newState) : Optional.empty();
     }
 
+    // Выбирает случайную фигуру из пула через ThreadLocalRandom (без общей синхронизации, как в Random)
     private Tetramino getRandomTetramino() {
-        return TETRAMINO_POOL.get(TETRAMINO_KEYS[RANDOM.nextInt(TETRAMINO_KEYS.length)]);
+        return TETRAMINO_POOL.get(TETRAMINO_KEYS[ThreadLocalRandom.current().nextInt(TETRAMINO_KEYS.length)]);
     }
 
     public Optional<State> burryTetramino(State state) {
@@ -342,7 +340,7 @@ public class PlayGame implements PlayGameService {
 
         // Заполняем оставшиеся пустые верхние строчки
         while (targetRow >= 0) {
-            java.util.Arrays.fill(newCells[targetRow], '0');
+            Arrays.fill(newCells[targetRow], '0');
             targetRow--;
         }
 
@@ -356,6 +354,7 @@ public class PlayGame implements PlayGameService {
         return true;
     }
 
+    // Проверяет выход фигуры за границы стакана (включая верхнюю границу nextY < 0) и пересечение с занятыми клетками
     private boolean checkCollision(State state, int dx, int dy, boolean rotate) {
         final char[][] m = rotate ? rotateMatrix(state.getStage().getTetramino().getShape()) : state.getStage().getTetramino().getShape();
         int h = m.length;
@@ -370,7 +369,7 @@ public class PlayGame implements PlayGameService {
                     int nextY = currentY + y + dy;
                     int nextX = currentX + x + dx;
 
-                    if (nextY >= HEIGHT || nextX < 0 || nextX >= WIDTH || cells[nextY][nextX] != '0') {
+                    if (nextY < 0 || nextY >= HEIGHT || nextX < 0 || nextX >= WIDTH || cells[nextY][nextX] != '0') {
                         return true;
                     }
                 }
