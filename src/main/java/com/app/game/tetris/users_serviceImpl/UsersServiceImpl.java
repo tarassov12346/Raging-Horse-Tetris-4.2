@@ -16,10 +16,13 @@ import java.util.stream.Collectors;
 @Service
 @Slf4j
 public class UsersServiceImpl implements UsersService {
-
+    // Синхронный gRPC-клиент (сгенерирован из .proto), внедряемый starter-библиотекой net.devh
+    // по имени канала "users-service" (адрес и дедлайн 5s заданы в application.properties).
+    // Блокирующее ожидание ответа безопасно паркует виртуальный поток Loom, не занимая OS-поток.
     @GrpcClient("users-service")
     private UserServiceGrpc.UserServiceBlockingStub userStub;
 
+    // Удаляет учетную запись пользователя по ID в users-service через gRPC
     @Override
     public void deleteUser(Long userId) {
         try {
@@ -30,6 +33,7 @@ public class UsersServiceImpl implements UsersService {
         }
     }
 
+    // Ищет профиль пользователя по ID через gRPC; при отсутствии записи или сбое возвращает null
     @Override
     public Users findUserById(Long userId) {
         try {
@@ -41,6 +45,7 @@ public class UsersServiceImpl implements UsersService {
         }
     }
 
+    // Ищет профиль пользователя по логину через gRPC; при отсутствии записи или сбое возвращает null
     @Override
     public Users findUserByUserName(String userName) {
         try {
@@ -52,6 +57,7 @@ public class UsersServiceImpl implements UsersService {
         }
     }
 
+    // Загружает список всех профилей по gRPC для таблицы пользователей в админ-панели
     @Override
     public List<Users> getAllUsers() {
         try {
@@ -69,17 +75,17 @@ public class UsersServiceImpl implements UsersService {
         }
     }
 
-    // --- Оптимизированный безопасный маппер ---
+    // Преобразует Protobuf-сообщение UserMsg в доменную модель Users
     private Users mapToAppModel(UserMsg msg) {
         Users user = new Users();
         user.setId(msg.getId());
         user.setUsername(msg.getUsername());
 
-        // 🔥 ЗАЩИТА ДАННЫХ: Пароли обнуляем, игровому движку они не нужны по стандарту PCI-DSS / OWASP
+        // Минимизация данных (OWASP): обнуляем поля паролей, так как игровому движку они не нужны
         user.setPassword(null);
         user.setPasswordConfirm(null);
 
-        // Безопасный маппинг сета ролей для админки
+        // Маппинг ролей для проверки прав и отображения в админ-панели
         Set<Roles> roles = msg.getRolesList().stream()
                 .map(r -> new Roles(r.getId(), r.getName()))
                 .collect(Collectors.toSet());
@@ -88,6 +94,7 @@ public class UsersServiceImpl implements UsersService {
         return user;
     }
 
+    // Проверяет через gRPC, заполнена ли таблица ролей в БД users-service
     @Override
     public boolean isRolesEmpty() {
         try {
@@ -99,6 +106,7 @@ public class UsersServiceImpl implements UsersService {
         }
     }
 
+    // Инициирует первичное заполнение таблицы ролей (ROLE_ADMIN, ROLE_USER) в users-service через gRPC
     @Override
     public void prepareRolesDB() {
         try {
