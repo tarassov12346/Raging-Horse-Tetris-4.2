@@ -3,7 +3,6 @@ package com.app.game.tetris.gameservice;
 import com.app.game.tetris.model.Game;
 
 import java.util.List;
-import java.util.concurrent.CompletableFuture;
 
 public interface GameService {
     String getGameData(String playerName);

@@ -12,7 +12,6 @@ import com.hazelcast.map.IMap;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
-import org.springframework.scheduling.TaskScheduler;
 import org.springframework.stereotype.Service;
 
 import java.util.Arrays;
@@ -328,7 +327,11 @@ public class PlayGame implements PlayGameService {
         int targetRow = HEIGHT - 1;
         int collapsedCount = 0;
 
-        // Линейный проход снизу вверх вместо ресурсоемких стримов
+        // Линейный проход снизу вверх без создания лишних объектов и стримов.
+        // System.arraycopy — compiler intrinsic в HotSpot: вместо поэлементного цикла for
+        // JVM компилирует его в блочное копирование памяти (с использованием SIMD-инструкций CPU,
+        // та же низкоуровневая идея работы с памятью, на которую опирается и Java Vector API).
+        // Исходный массив не мутируется — параллельное чтение кадра всегда видит цельный стакан. originalCells остаётся нетронутым — любой поток, который уже держит ссылку на старый State, спокойно дочитывает цельный прошлый кадр.
         for (int srcRow = HEIGHT - 1; srcRow >= 0; srcRow--) {
             if (!isFull(originalCells[srcRow])) {
                 System.arraycopy(originalCells[srcRow], 0, newCells[targetRow], 0, WIDTH);

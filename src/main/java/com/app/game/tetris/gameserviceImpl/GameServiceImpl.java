@@ -2,6 +2,7 @@ package com.app.game.tetris.gameserviceImpl;
 
 import com.app.game.tetris.client.GameClient;
 import com.app.game.tetris.gameservice.GameService;
+import com.app.game.tetris.model.Game;
 import com.app.service.grpc.Empty;
 import com.app.service.grpc.GameIntegrationServiceGrpc;
 import com.app.service.grpc.GameRecordRequest;
@@ -17,15 +18,22 @@ import java.util.List;
 @Slf4j
 public class GameServiceImpl implements GameService {
 
+    // Синхронный gRPC-клиент (сгенерирован из .proto), внедряемый starter-библиотекой net.devh
+    // по имени канала "game-service" (адрес и дедлайн 5s заданы в application.properties).
+    // Используется в getGameData, getAllGames и doRecord; блокирующее ожидание ответа
+    // безопасно паркует виртуальный поток Loom, не занимая OS-поток.
     @GrpcClient("game-service")
     private GameIntegrationServiceGrpc.GameIntegrationServiceBlockingStub gameStub;
 
-    private final GameClient gameClient; // Декларативный Feign-клиент для удалений
+    // Декларативный Feign-клиент для каскадного удаления записей игрока по HTTP
+    private final GameClient gameClient;
 
     public GameServiceImpl(GameClient gameClient) {
         this.gameClient = gameClient;
     }
 
+    // Запрашивает глобальный и личный рекорды игрока по gRPC
+    // и собирает JSON-строку через JSONObject (при сбое возвращает "{}")
     @Override
     public String getGameData(String playerName) {
         try {
@@ -34,7 +42,6 @@ public class GameServiceImpl implements GameService {
             var request = PlayerRequest.newBuilder().setPlayerName(playerName).build();
             var res = gameStub.getGameScore(request);
 
-            // 🔥 ОПТИМИЗАЦИЯ: Безопасная сборка через нативный JSONObject (исключает ошибки синтаксиса JSON)
             JSONObject json = new JSONObject();
             json.put("bestplayer", res.getBestPlayer());
             json.put("bestscore", res.getBestScore());
@@ -48,16 +55,17 @@ public class GameServiceImpl implements GameService {
         }
     }
 
+    // Загружает полный список результатов по gRPC для админ-панели;
+    // логирование вынесено за пределы цикла маппинга, чтобы не перегружать ввод-вывод логгера
     @Override
-    public List<com.app.game.tetris.model.Game> getAllGames() {
+    public List<Game> getAllGames() {
         log.info("📦 Запрос полного списка игр через gRPC");
         try {
             var response = gameStub.getAllGames(Empty.newBuilder().build());
 
-            // 🔥 ЗАЩИТА ОТ THREAD PINNING: Убираем лог из каждой итерации маппинга
-            List<com.app.game.tetris.model.Game> games = response.getGamesList().stream()
+            List<Game> games = response.getGamesList().stream()
                     .map(g -> {
-                        var game = new com.app.game.tetris.model.Game(g.getPlayerName(), g.getPlayerScore());
+                        var game = new Game(g.getPlayerName(), g.getPlayerScore());
                         game.setId(g.getId());
                         return game;
                     })
@@ -72,7 +80,8 @@ public class GameServiceImpl implements GameService {
         }
     }
 
-    // 🔥 ИСПРАВЛЕНИЕ: Убираем @Async, так как метод уже изолирован в Loom-экзекуторе контроллера
+    // Синхронный Feign-вызов каскадного удаления: выполняется в виртуальном потоке Loom,
+    // который уже запущен на уровне TetrisController (отдельный @Async не нужен)
     @Override
     public void deleteGameData(String playerName) {
         try {
@@ -83,9 +92,9 @@ public class GameServiceImpl implements GameService {
         }
     }
 
-    // 🔥 ИСПРАВЛЕНИЕ: Убираем @Async, управление потоком полностью контролирует loomExecutor контроллера
+    // Отправляет финальный счет партии по gRPC в PG-microservice
     @Override
-    public void doRecord(com.app.game.tetris.model.Game game) {
+    public void doRecord(Game game) {
         try {
             log.info("🏆 gRPC: Сохранение рекорда для игрока: {}", game.getPlayerName());
 
