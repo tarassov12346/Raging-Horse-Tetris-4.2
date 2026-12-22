@@ -313,8 +313,8 @@ public class TetrisController {
                 // 2. ПОДГОТОВКА И ПАКЕТНАЯ ОТПРАВКА РЕЗУЛЬТАТОВ (gRPC)
                 // ==========================================
                 var grpcGames = gameService.getAllGames();
-                List<GameRecord> recordDtos = grpcGames.stream()
-                        .map(game -> new GameRecord(game.getId(), game.getPlayerName(), game.getPlayerScore()))
+                List<GameRecordDTO> recordDtos = grpcGames.stream()
+                        .map(game -> new GameRecordDTO(game.getId(), game.getPlayerName(), game.getPlayerScore()))
                         .collect(Collectors.toList());
                 // Отправляем список всегда (даже пустой []), чтобы таблица результатов на фронте не хранила удаленную запись
                 this.template.convertAndSend("/topic/results", recordDtos);
