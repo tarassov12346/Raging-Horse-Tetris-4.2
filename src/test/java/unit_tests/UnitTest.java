@@ -126,10 +126,10 @@ public class UnitTest {
         log.info("collapsed layers count={}", collapsedLayersCount);
         log.info("players score ={}", newState.getGame().getPlayerScore());
 
-        Stage expectedStage = unitTestService.makeStageWithOnlyLeftUnfilledRows(collapsedLayersCount);
-        expectedStage.setTetramino(tetramino);
-        expectedStage.setTetraminoX(tetraminoX);
-        expectedStage.setTetraminoY(tetraminoY);
+        Stage baseStage = unitTestService.makeStageWithOnlyLeftUnfilledRows(collapsedLayersCount);
+        Stage expectedStage = playGameService.buildStage(
+                baseStage.getCells(), tetramino, tetraminoX, tetraminoY, collapsedLayersCount
+        );
 
         State expectedState = playGameService.buildState(expectedStage, true, new Game("Tester", collapsedLayersCount * 10));
 
@@ -163,10 +163,10 @@ public class UnitTest {
         int expectedX = newState.getStage().getTetraminoX();
         Assertions.assertTrue(expectedX == 0 || expectedX == -1, "Фигура вышла за левую границу стакана!");
 
-        Stage expectedStage = unitTestService.makeStageWithOnlyLeftUnfilledRows(collapsedLayersCount);
-        expectedStage.setTetramino(tetramino);
-        expectedStage.setTetraminoX(expectedX);
-        expectedStage.setTetraminoY(tetraminoY);
+        Stage baseStage = unitTestService.makeStageWithOnlyLeftUnfilledRows(collapsedLayersCount);
+        Stage expectedStage = playGameService.buildStage(
+                baseStage.getCells(), tetramino, expectedX, tetraminoY, collapsedLayersCount
+        );
 
         State expectedState = playGameService.buildState(expectedStage, true, new Game(username, collapsedLayersCount * 10));
         Assertions.assertEquals(expectedState, newState);
@@ -195,10 +195,10 @@ public class UnitTest {
         int expectedY = newState.getStage().getTetraminoY();
         Assertions.assertTrue(expectedY == 15 || expectedY == 16, "Фигура не долетела до дна стакана!");
 
-        Stage expectedStage = unitTestService.makeStageWithOnlyLeftUnfilledRows(collapsedLayersCount);
-        expectedStage.setTetramino(tetramino);
-        expectedStage.setTetraminoX(tetraminoX);
-        expectedStage.setTetraminoY(expectedY);
+        Stage baseStage = unitTestService.makeStageWithOnlyLeftUnfilledRows(collapsedLayersCount);
+        Stage expectedStage = playGameService.buildStage(
+                baseStage.getCells(), tetramino, tetraminoX, expectedY, collapsedLayersCount
+        );
 
         State expectedState = playGameService.buildState(expectedStage, true, new Game(username, collapsedLayersCount * 10));
         Assertions.assertEquals(expectedState, newState);
@@ -228,10 +228,10 @@ public class UnitTest {
         Tetramino newTetramino = new Tetramino(rotatedMatrix);
         int collapsedLayersCount = newState.getStage().getCollapsedLayersCount();
 
-        Stage expectedStage = unitTestService.makeStageWithOnlyLeftUnfilledRows(collapsedLayersCount);
-        expectedStage.setTetramino(newTetramino);
-        expectedStage.setTetraminoX(tetraminoX);
-        expectedStage.setTetraminoY(tetraminoY);
+        Stage baseStage = unitTestService.makeStageWithOnlyLeftUnfilledRows(collapsedLayersCount);
+        Stage expectedStage = playGameService.buildStage(
+                baseStage.getCells(), newTetramino, tetraminoX, tetraminoY, collapsedLayersCount
+        );
 
         State expectedState = playGameService.buildState(expectedStage, true, new Game(username, collapsedLayersCount * 10));
 
