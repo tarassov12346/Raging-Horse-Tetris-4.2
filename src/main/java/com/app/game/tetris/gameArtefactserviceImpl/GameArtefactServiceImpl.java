@@ -33,7 +33,9 @@ public class GameArtefactServiceImpl implements GameArtefactService {
     //   поэтому параллельный пул потребовал бы запускать отдельный процесс Firefox на каждый поток
     //   (например, 4 потока = 4 браузера = ~600 МБ RAM).
     // - Мы сознательно выбираем 1 выделенный OS-поток и 1 процесс Firefox (~150 МБ RAM):
-    //   это исключает гонки потоков (__adopt__) и экономит память для всего стека в GitHub Codespaces.
+    //   это исключает гонки потоков внутри канала взаимодействия Java-клиента Playwright с сервером Node.js,
+    //   через который в JVM передаются и регистрируются браузерные объекты (BrowserContext, Page, Request )
+    //   и экономит память для всего стека в GitHub Codespaces.
     // - Для самой игры это не узкое горлышко: скриншот снимается 1 раз в конце партии в фоне уже после
     //   мгновенной отправки результата игроку, а виртуальные потоки Loom не блокируются и не простаивают
     //   (очередь переваривает ~3-5 кадров/сек; при наличии свободной RAM легко масштабируется
@@ -48,7 +50,8 @@ public class GameArtefactServiceImpl implements GameArtefactService {
         this.browser = browser;
         this.baseUrl = baseUrl;
     }
-
+    // Асинхронная точка входа: ставит задачу рендера в очередь выделенного OS-потока Playwright
+    // и возвращает CompletableFuture<byte[]>, который виртуальный поток Loom ожидает без блокировки OS-потока.
     @Override
     public CompletableFuture<byte[]> makeDesktopSnapshot(String fileNameDetail,
                                                          PlayGameService playGameService,
@@ -66,6 +69,8 @@ public class GameArtefactServiceImpl implements GameArtefactService {
                                              State state,
                                              String bestPlayerName,
                                              int bestPlayerScore) {
+        // Изолированный BrowserContext на каждый снимок + try-with-resources гарантируют,
+        // что вкладка и ее память в Firefox будут освобождены сразу после генерации кадра.
         try (BrowserContext context = browser.newContext();
              Page page = context.newPage()) {
 
@@ -78,7 +83,8 @@ public class GameArtefactServiceImpl implements GameArtefactService {
 
             page.navigate(baseUrl + "/html/snapShot.html");
             page.waitForSelector("#c19v11");
-
+             // Оптимизация IPC с браузером: вместо 200+ отдельных вызовов Playwright из Java
+            // передаем всю матрицу и статистику одним JSON-объектом в единый JS-скрипт page.evaluate(...).
             String massiveJsInject = """
                 (data) => {
                     let cells = data.cells;
@@ -130,7 +136,9 @@ public class GameArtefactServiceImpl implements GameArtefactService {
             return new byte[0];
         }
     }
-
+    // Graceful Shutdown: корректно останавливает пул рендеринга при остановке Spring-контекста,
+    // давая текущему скриншоту до 5 секунд на завершение.
+    // эта анотация помечает метод внутри Spring-бина для автоматического вызова перед тем, как контейнер уничтожит этот бин при остановке приложения.
     @PreDestroy
     public void shutdown() {
         log.info("🛑 Завершение работы пула рендеринга Playwright...");
